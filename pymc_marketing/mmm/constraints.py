@@ -117,6 +117,43 @@ def build_default_sum_constraint(key: str = "default") -> Constraint:
     )
 
 
+def build_budget_limit_constraint(key: str = "budget_limit") -> Constraint:
+    """Return a Constraint enforcing sum(budgets) <= total_budget.
+
+    The inequality counterpart of :func:`build_default_sum_constraint`: the budget is
+    a ceiling, so money stays unspent when the bounds, or a utility that prices
+    spend, make the last of it not worth allocating. With an objective that grows
+    with spend and bounds that leave room, the whole budget is still spent. Its
+    scale is 1, as for the default constraint.
+
+    Examples
+    --------
+    .. code-block:: python
+
+        optimizer = mmm.budget_optimizer(
+            start_date="2025-01-06",
+            end_date="2025-03-31",
+            constraints=[build_budget_limit_constraint()],
+        )
+    """
+
+    def _constraint_fun(
+        budgets_sym: XTensorVariable, total_budget_sym: XTensorVariable, optimizer
+    ) -> XTensorVariable:
+        contributions = optimizer.optimization_variables.budget_contributions()
+        total = contributions[0].sum()
+        for contribution in contributions[1:]:
+            total = total + contribution.sum()
+        return total_budget_sym - total
+
+    return Constraint(
+        key=key,
+        constraint_type="ineq",
+        constraint_fun=_constraint_fun,
+        scale=1.0,
+    )
+
+
 def compile_constraints_for_scipy(constraints: list[Constraint] | dict, optimizer):
     """Compile constraints for scipy."""
     compiled_constraints = []

@@ -37,6 +37,7 @@ from pymc_marketing.mmm import (
 )
 from pymc_marketing.mmm.additive_effect import LinearTrendEffect, MuEffect
 from pymc_marketing.mmm.budget_optimizer import BudgetOptimizer, BuildMergedModel
+from pymc_marketing.mmm.constraints import build_budget_limit_constraint
 from pymc_marketing.mmm.linear_trend import LinearTrend
 from pymc_marketing.mmm.mmm import (
     MMM,
@@ -3276,3 +3277,133 @@ def test_a_dict_schedule_reaches_every_geo(dummy_df, fitted_mmm):
     )
     first_capped = next(cell for cell in media.flat_labels() if "channel_1" in cell)
     assert f"{first_capped} (breakpoint" in message
+
+
+def test_estimate_budget_bounds_with_a_fitted_mmm(dummy_df, fitted_mmm):
+    """Posterior bounds from ``mmm.budget_optimizer`` feed ``allocate_budget``."""
+    _df_kwargs, X_dummy, _y_dummy = dummy_df
+    start = X_dummy["date_week"].max() + pd.Timedelta(weeks=1)
+    fitted_mmm.add_original_scale_contribution_variable(["channel_contribution"])
+    optimizer = fitted_mmm.budget_optimizer(
+        start_date=start,
+        end_date=start + pd.Timedelta(weeks=4),
+        constraints=[build_budget_limit_constraint()],
+    )
+    total_budget = 10.0
+    mask = optimizer.budgets_to_optimize
+    even = xr.full_like(mask, total_budget / mask.size, dtype=float)
+    # A threshold the model can reach: its mean marginal return at an even plan.
+    gradient = optimizer.evaluate_plan(even).utility_gradient["channel_data"]
+    threshold = float(gradient.mean()) / optimizer.num_periods
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        estimate = optimizer.estimate_budget_bounds(
+            search_upper=total_budget,
+            marginal_return_threshold=threshold,
+            probability=0.5,
+        )
+
+    assert set(estimate.budget_bounds.dims) == {"geo", "channel", "bound"}
+    upper = estimate.budget_bounds.sel(bound="upper")
+    assert ((upper >= 0) & (upper <= total_budget)).all()
+    diagnostics = estimate.diagnostics
+    assert "interior" in set(diagnostics["status"].values.ravel())
+    held = diagnostics["status"].isin(["interior", "search_limit"])
+    assert (diagnostics["probability_at_upper"].where(held, 1.0) >= 0.5).all()
+    # The history is the largest spend per geo and channel the model was fitted on.
+    for channel in ("channel_1", "channel_2"):
+        expected = X_dummy.groupby("geo")[channel].max()
+        np.testing.assert_allclose(
+            diagnostics["historical_spend"].sel(channel=channel, geo=expected.index),
+            expected,
+        )
+
+    estimate.require_feasible(total_budget, spend_all=False)
+    budgets, result = optimizer.allocate_budget(
+        total_budget=total_budget, budget_bounds=estimate.budget_bounds
+    )
+    assert result.success
+    assert float(budgets.sum()) <= total_budget + 1e-6
+    assert (budgets <= upper.transpose(*budgets.dims) + 1e-6).all()
+
+
+def test_estimate_budget_bounds_shadow_price_with_a_fitted_mmm(dummy_df, fitted_mmm):
+    """The shadow price of a fitted MMM is the default allocation's marginal return."""
+    _df_kwargs, X_dummy, _y_dummy = dummy_df
+    start = X_dummy["date_week"].max() + pd.Timedelta(weeks=1)
+    fitted_mmm.add_original_scale_contribution_variable(["channel_contribution"])
+    optimizer = fitted_mmm.budget_optimizer(
+        start_date=start,
+        end_date=start + pd.Timedelta(weeks=4),
+        constraints=[build_budget_limit_constraint()],
+    )
+    total_budget = 10.0
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        estimate = optimizer.estimate_budget_bounds(total_budget, probability=0.9)
+
+    assert estimate.threshold_source == "shadow_price"
+    price = estimate.marginal_return_threshold
+    assert price > 0
+    diagnostics = estimate.diagnostics
+    reference = diagnostics["reference_budget"]
+    np.testing.assert_allclose(float(reference.sum()), total_budget, rtol=1e-6)
+    # KKT: cells strictly inside [0, total_budget] earn the shadow price at the margin.
+    interior = (reference > 1e-3) & (reference < total_budget - 1e-3)
+    assert interior.any()
+    np.testing.assert_allclose(
+        diagnostics["reference_marginal_return"].where(interior, drop=True),
+        price,
+        rtol=1e-3,
+    )
+    upper = estimate.budget_bounds.sel(bound="upper")
+    held = diagnostics["status"] == "interior"
+    assert (upper.where(held, drop=True) <= total_budget).all()
+
+    budgets, result = optimizer.allocate_budget(
+        total_budget=total_budget, budget_bounds=estimate.budget_bounds
+    )
+    assert result.success
+    assert float(budgets.sum()) <= total_budget + 1e-6
+
+
+def test_estimate_budget_bounds_refuses_a_mediated_objective(
+    dummy_df, fitted_mmm_mediated
+):
+    """Cell contributions do not carry what the mu effect adds to the total response."""
+    _df_kwargs, X_dummy, _y_dummy = dummy_df
+    start = X_dummy["date_week"].max() + pd.Timedelta(weeks=1)
+    fitted_mmm_mediated.add_original_scale_contribution_variable(
+        ["channel_contribution"]
+    )
+    optimizer = fitted_mmm_mediated.budget_optimizer(
+        start_date=start,
+        end_date=start + pd.Timedelta(weeks=4),
+        response_variable="total_response_original_scale",
+    )
+    with pytest.raises(ValueError, match="does not change by the sum of the cell"):
+        optimizer.estimate_budget_bounds(
+            marginal_return_threshold=1.0, search_upper=10.0
+        )
+
+
+def test_estimate_budget_bounds_names_the_missing_cell_variable(dummy_df):
+    """Without the original-scale contribution, the error says how to add it."""
+    df_kwargs, X_dummy, y_dummy = dummy_df
+    mmm = MMM(
+        adstock=GeometricAdstock(l_max=4),
+        saturation=LogisticSaturation(),
+        **df_kwargs,
+    )
+    mmm.build_model(X=X_dummy, y=y_dummy)
+    prior = pm.sample_prior_predictive(draws=4, model=mmm.model, random_seed=1)
+    mmm.idata = xr.DataTree.from_dict({"posterior": prior.prior})
+    start = X_dummy["date_week"].max() + pd.Timedelta(weeks=1)
+    optimizer = mmm.budget_optimizer(
+        start_date=start, end_date=start + pd.Timedelta(weeks=4)
+    )
+    with pytest.raises(ValueError, match=r"add_original_scale_contribution_variable"):
+        optimizer.estimate_budget_bounds(
+            marginal_return_threshold=1.0, search_upper=10.0
+        )

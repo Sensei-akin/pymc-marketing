@@ -233,6 +233,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import (
+    TYPE_CHECKING,
     Any,
     ClassVar,
     Literal,
@@ -300,6 +301,9 @@ from pymc_marketing.pytensor_utils import (
     reorder_to_model_coords,
 )
 from pymc_marketing.version import __version__
+
+if TYPE_CHECKING:
+    from pymc_marketing.mmm.budget_bounds import BudgetBoundsEstimate
 
 _VALIDATION_WARNING_SKIP = (_PKG_PREFIX, str(Path(pydantic.__file__).resolve().parent))
 """Frames to skip when warning from inside :class:`BudgetOptimizer` validation.
@@ -1794,6 +1798,9 @@ class BudgetOptimizer(BaseModel):
     _response_functions: dict[str, tuple[Callable, tuple[str, ...]]] = PrivateAttr(
         default_factory=dict
     )
+    # Per-cell responses compiled by `estimate_budget_bounds`, keyed by variable name.
+    _cell_response_functions: dict[str, Callable] = PrivateAttr(default_factory=dict)
+    _cell_structure_checked: set[str] = PrivateAttr(default_factory=set)
 
     @model_validator(mode="before")
     @classmethod
@@ -2459,6 +2466,49 @@ class BudgetOptimizer(BaseModel):
             objective_gradient=self._variables.unpack(np.asarray(gradient)),
             constraint_residuals=residuals,
         )
+
+    def estimate_budget_bounds(
+        self, total_budget: float | None = None, **kwargs: Any
+    ) -> "BudgetBoundsEstimate":
+        """Estimate upper budget bounds from the posterior marginal return.
+
+        For every optimized cell, find the largest per-period budget at which the
+        marginal return reaches a benchmark with a required posterior probability.
+        The benchmark is the shadow price of ``total_budget``, unless a
+        ``marginal_return_threshold`` is passed. The result's ``budget_bounds`` is
+        ready for :meth:`allocate_budget`. Opt-in: nothing here runs unless it is
+        called.
+
+        Parameters
+        ----------
+        total_budget : float, optional
+            Available budget per period, from which the shadow price is derived.
+        **kwargs
+            Forwarded to
+            :func:`~pymc_marketing.mmm.budget_bounds.estimate_budget_bounds`, which
+            documents them: ``probability``, ``marginal_return_threshold``,
+            ``search_upper``, ``lower`` and the search settings.
+
+        Returns
+        -------
+        BudgetBoundsEstimate
+            The bounds, the benchmark, their per-cell diagnostics and the grid scan.
+
+        Examples
+        --------
+        .. code-block:: python
+
+            estimate = optimizer.estimate_budget_bounds(
+                total_budget=4_000, probability=0.9
+            )
+            result = optimizer.allocate_budget(
+                total_budget=4_000,
+                budget_bounds=estimate.budget_bounds,
+            )
+        """
+        from pymc_marketing.mmm.budget_bounds import estimate_budget_bounds
+
+        return estimate_budget_bounds(self, total_budget, **kwargs)
 
     def delivery_reports(
         self, plan: DataArray | Mapping[str, DataArray]
@@ -3557,6 +3607,8 @@ class BudgetOptimizer(BaseModel):
         rebuilt, and the response functions compiled against them are dropped.
         """
         self._response_functions = {}
+        self._cell_response_functions = {}
+        self._cell_structure_checked = set()
         self._compile_objective_and_grad()
         self.set_constraints(constraints=list(self._constraints.values()))
 
