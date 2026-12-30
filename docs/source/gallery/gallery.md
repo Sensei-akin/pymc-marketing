@@ -172,6 +172,11 @@ Welcome to the PyMC-Marketing example gallery! This gallery provides visual navi
 :link: ../notebooks/mmm/mmm_budget_allocation_example.html
 :::
 
+:::{grid-item-card} Automatic Budget Bounds
+:img-top: ../gallery/images/mmm_automatic_budget_bounds.png
+:link: ../notebooks/mmm/mmm_automatic_budget_bounds.html
+:::
+
 :::{grid-item-card} Budget Allocation and Risk Assessment
 :img-top: ../gallery/images/mmm_allocation_assessment.png
 :link: ../notebooks/mmm/mmm_allocation_assessment.html

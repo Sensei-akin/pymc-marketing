@@ -72,6 +72,8 @@ sections:
         cards:
           - title: Budget Allocation Example
             notebook: mmm/mmm_budget_allocation_example
+          - title: "Automatic Budget Bounds"
+            notebook: mmm/mmm_automatic_budget_bounds
           - title: Budget Allocation and Risk Assessment
             notebook: mmm/mmm_allocation_assessment
           - title: Multi-Objective Optimization
